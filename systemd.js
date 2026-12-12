@@ -9,21 +9,12 @@ function runCommand(command, args, input) {
 		let stdout = "";
 		let stderr = "";
 
-		child.stdout.on("data", (chunk) => {
-			stdout += chunk;
-		});
-
-		child.stderr.on("data", (chunk) => {
-			stderr += chunk;
-		});
-
+		child.stdout.on("data", (chunk) => (stdout += chunk));
+		child.stderr.on("data", (chunk) => (stderr += chunk));
 		child.on("error", reject);
 
-		if (input !== undefined && input !== null) {
-			child.stdin.write(input);
-			if (!String(input).endsWith("\n")) {
-				child.stdin.write("\n");
-			}
+		if (input != null) {
+			child.stdin.write(input + "\n");
 		}
 
 		child.stdin.end();
@@ -31,55 +22,87 @@ function runCommand(command, args, input) {
 		child.on("close", (code, signal) => {
 			if (code === 0) {
 				resolve({ stdout, stderr });
-				return;
+			} else {
+				const error = new Error(
+					stderr.trim() || `Command exited with code ${code}`,
+				);
+				error.code = code;
+				error.signal = signal;
+				error.stdout = stdout;
+				error.stderr = stderr;
+				reject(error);
 			}
-
-			const error = new Error(
-				stderr.trim() || `${command} exited with code ${code}`,
-			);
-			error.code = code;
-			error.signal = signal;
-			error.stdout = stdout;
-			error.stderr = stderr;
-			reject(error);
 		});
 	});
 }
 
+function parseServiceId(serviceId) {
+	const [manager, ...parts] = serviceId.split(":");
+
+	if (manager === "user" || manager === "system") {
+		return {
+			manager,
+			name: parts.join(":"),
+		};
+	}
+
+	return {
+		manager: "system",
+		name: serviceId,
+	};
+}
+
 function parseSystemctlShow(output) {
-	return output.split("\n").reduce((accumulator, line) => {
-		if (!line) {
-			return accumulator;
-		}
+	return output.split("\n").reduce((acc, line) => {
+		const index = line.indexOf("=");
+		if (index === -1) return acc;
 
-		const separatorIndex = line.indexOf("=");
-		if (separatorIndex === -1) {
-			return accumulator;
-		}
-
-		const key = line.slice(0, separatorIndex);
-		const value = line.slice(separatorIndex + 1);
-		accumulator[key] = value;
-		return accumulator;
+		acc[line.slice(0, index)] = line.slice(index + 1);
+		return acc;
 	}, {});
 }
 
-function runSystemctl(args, password) {
-	return runCommand("sudo", ["-S", "systemctl", ...args], password).then(
-		(result) => result.stdout,
-	);
+// Read-only commands: never require sudo.
+function systemctlReadCommand(manager, args) {
+	if (manager === "user") {
+		return runCommand("systemctl", ["--user", ...args]);
+	}
+
+	return runCommand("systemctl", args);
 }
 
-function getSystemctlShow(serviceName) {
-	return runCommand("systemctl", [
+// Service control commands: retain existing sudo behavior.
+function systemctlCommand(manager, args, password) {
+	if (manager === "user") {
+		return runCommand("systemctl", ["--user", ...args]);
+	}
+
+	return runCommand("sudo", ["-S", "systemctl", ...args], password);
+}
+
+async function getSystemctlShow(serviceId) {
+	const { manager, name } = parseServiceId(serviceId);
+
+	const result = await systemctlReadCommand(manager, [
 		"show",
-		"--property=Description,ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,CPUUsageNSec,TasksCurrent,FragmentPath",
-		serviceName,
-	]).then((result) => parseSystemctlShow(result.stdout));
+		"--property=Id,Description,ActiveState,SubState,UnitFileState,MainPID,MemoryCurrent,CPUUsageNSec,TasksCurrent,FragmentPath",
+		name,
+	]);
+
+	return parseSystemctlShow(result.stdout);
+}
+
+async function runSystemctl(args, password, serviceId) {
+	const { manager } = parseServiceId(serviceId);
+
+	const result = await systemctlCommand(manager, args, password);
+
+	return result.stdout;
 }
 
 module.exports = {
 	runSystemctl,
 	getSystemctlShow,
 	parseSystemctlShow,
+	parseServiceId,
 };
